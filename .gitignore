@@ -6,3 +6,4 @@ outputs/*
 watchfolder/*
 *.out
 debug/*
+.venv/*
