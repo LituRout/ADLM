@@ -20,6 +20,14 @@ base_scaling_factor1: 3e-3
 base_scaling_factor2: 1
 replica_backbone: None
 
+# TF-IDF based threshold optimization
+use_tfidf_threshold: True  # Set to True to use TF-IDF based threshold
+idf_path: outputs/tf-idf/tf-idf_stats.json  # Path to TF-IDF stats JSON (includes IDF + TF-IDF statistics)
+tfidf_threshold_init: 1.0  # Initial value for learnable TF-IDF threshold
+tfidf_temperature: 10.0  # Temperature for soft mask (higher = harder mask)
+normalize_tfidf: True  # Whether to normalize TF-IDF scores using global statistics
+tfidf_norm_method: zscore  # Normalization method: zscore (recommended)
+
 seed: 1
 
 loader:
@@ -71,6 +79,7 @@ optim:
   beta1: 0.9
   beta2: 0.999
   eps: 1e-8
+  threshold_lr: null  # Learning rate for TF-IDF threshold (default: same as lr)
 
 trainer:
   _target_: lightning.Trainer

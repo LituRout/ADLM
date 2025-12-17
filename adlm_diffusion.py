@@ -5,6 +5,7 @@ Developed upon https://github.com/kuleshov-group/remdm/blob/main/diffusion.py.
 
 import collections
 import itertools
+import json
 import math
 import os
 import typing
@@ -14,6 +15,7 @@ import hydra.utils
 import lightning as L
 import numpy as np
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 import torchmetrics
 import transformers
@@ -163,6 +165,10 @@ class Diffusion(L.LightningModule):
     self.neg_infinity = -1000000.0
     self.fast_forward_epochs = None
     self.fast_forward_batches = None
+    
+    # TF-IDF関連の初期化
+    self._init_tfidf()
+    
     self._validate_configuration()
 
   def load_state_dict(self, state_dict, strict: bool = True):
@@ -177,6 +183,66 @@ class Diffusion(L.LightningModule):
           remapped_state_dict[key] = value
       state_dict = remapped_state_dict
     return super().load_state_dict(state_dict, strict=strict)
+
+  def _init_tfidf(self):
+    """TF-IDF関連の初期化"""
+    self.use_tfidf_threshold = getattr(self.config, 'use_tfidf_threshold', False)
+    # TF-IDF正規化の設定
+    self.normalize_tfidf = getattr(self.config, 'normalize_tfidf', True)
+    self.tfidf_norm_method = getattr(self.config, 'tfidf_norm_method', 'zscore')
+    self.tfidf_mean = 0.0
+    self.tfidf_std = 1.0
+    
+    if self.use_tfidf_threshold and self.config.enable_anchor_loss:
+      # IDFおよびTF-IDF統計情報をロード
+      idf_path = getattr(self.config, 'idf_path', None)
+      if idf_path is None:
+        # デフォルトパス（TF-IDF統計を含むファイルを想定）
+        idf_path = os.path.join(
+          os.path.dirname(os.path.dirname(__file__)),
+          'outputs/tf-idf/tf-idf_stats.json'
+        )
+      
+      if os.path.exists(idf_path):
+        with open(idf_path, 'r', encoding='utf-8') as f:
+          idf_data = json.load(f)
+        # token_id -> IDF マッピング
+        if 'id_to_idf' in idf_data:
+          self.id_to_idf = {int(k): float(v) for k, v in idf_data['id_to_idf'].items()}
+        else:
+          # 従来のIDF専用ファイル形式にもフォールバック
+          self.id_to_idf = {int(k): float(v) for k, v in idf_data.get('id_to_idf', {}).items()}
+        # token -> token_id マッピング（存在すれば保持）
+        self.token_to_id = idf_data.get('token_to_id', {})
+        print(f'Loaded IDF scores from {idf_path}')
+        print(f'  Vocabulary size: {len(self.id_to_idf):,}')
+
+        # TF-IDF分布の統計量（あれば正規化に使用）
+        stats = idf_data.get('statistics', {})
+        raw_stats = stats.get('raw_scores', {})
+        self.tfidf_mean = float(raw_stats.get('mean', 0.0))
+        self.tfidf_std = float(raw_stats.get('std', 1.0)) if float(raw_stats.get('std', 0.0)) > 0 else 1.0
+        print(f'Loaded TF-IDF stats: mean={self.tfidf_mean:.6f}, std={self.tfidf_std:.6f}')
+      else:
+        print(f'Warning: IDF file not found at {idf_path}')
+        raise FileNotFoundError(f'IDF file not found at {idf_path}')
+      
+      # 閾値を学習可能パラメータとして定義
+      if self.use_tfidf_threshold:
+        initial_threshold = getattr(self.config, 'tfidf_threshold_init', 1.0)
+        # 初期値をsoftplusで正の値に制約
+        self.tfidf_threshold = nn.Parameter(
+          torch.tensor(initial_threshold, dtype=torch.float32)
+        )
+        # マスク生成の温度パラメータ（soft mask用）
+        self.tfidf_temperature = getattr(self.config, 'tfidf_temperature', 10.0)
+        print(f'Initialized TF-IDF threshold: {initial_threshold:.6f}')
+    else:
+      self.use_tfidf_threshold = False
+      self.id_to_idf = {}
+      self.token_to_id = {}
+      self.tfidf_threshold = None
+      self.tfidf_temperature = 10.0
 
   def _validate_configuration(self):
     assert not (self.change_of_variables
@@ -515,15 +581,44 @@ class Diffusion(L.LightningModule):
                         self.denoiser.parameters()))
 
   def configure_optimizers(self):
+    # 基本パラメータ
+    params = itertools.chain(
+      self.backbone.parameters(),
+      self.noise.parameters(),
+      self.denoiser.parameters()
+    )
+    
+    # TF-IDF閾値を最適化対象に追加
+    if self.use_tfidf_threshold and self.tfidf_threshold is not None:
+      params = itertools.chain(params, [self.tfidf_threshold])
+    
     optimizer = torch.optim.AdamW(
-      itertools.chain(self.backbone.parameters(),
-                      self.noise.parameters(),
-                      self.denoiser.parameters()),
+      params,
       lr=self.config.optim.lr,
       betas=(self.config.optim.beta1,
              self.config.optim.beta2),
       eps=self.config.optim.eps,
       weight_decay=self.config.optim.weight_decay)
+    
+    # 閾値用の学習率を小さく設定（オプション）
+    if self.use_tfidf_threshold and self.tfidf_threshold is not None:
+      threshold_lr = getattr(self.config.optim, 'threshold_lr', None)
+      if threshold_lr is not None:
+        # パラメータグループを分離して学習率を設定
+        optimizer = torch.optim.AdamW(
+          [
+            {'params': itertools.chain(
+              self.backbone.parameters(),
+              self.noise.parameters(),
+              self.denoiser.parameters()
+            )},
+            {'params': [self.tfidf_threshold], 'lr': threshold_lr}
+          ],
+          lr=self.config.optim.lr,
+          betas=(self.config.optim.beta1,
+                 self.config.optim.beta2),
+          eps=self.config.optim.eps,
+          weight_decay=self.config.optim.weight_decay)
 
     scheduler = hydra.utils.instantiate(
       self.config.lr_scheduler, optimizer=optimizer)
@@ -1175,11 +1270,20 @@ class Diffusion(L.LightningModule):
         index=x0[:, :, None]).squeeze(-1)
       
       # create mask to only compute loss on anchor tokens
-      anchor_masks = [
-        self.create_sequence_mask(x0[i], self.config.threshold)
-        for i in range(x0.shape[0])
-      ]
-      anchor_mask = torch.stack(anchor_masks).to(x0.device)
+      if self.use_tfidf_threshold:
+        # TF-IDFベースのマスク生成
+        anchor_masks = [
+          self.create_sequence_mask(x0[i], self.config.threshold)
+          for i in range(x0.shape[0])
+        ]
+        anchor_mask = torch.stack(anchor_masks).to(x0.device)
+      else:
+        # 元の頻度ベースのマスク生成
+        anchor_masks = [
+          self.create_sequence_mask(x0[i], self.config.threshold)
+          for i in range(x0.shape[0])
+        ]
+        anchor_mask = torch.stack(anchor_masks).to(x0.device)
 
       # compute scaling factor for anchor loss
       progress = self.global_step / self.config.trainer.max_steps
@@ -1196,6 +1300,15 @@ class Diffusion(L.LightningModule):
                   on_step=True,
                   on_epoch=False,
                   sync_dist=True)
+          # TF-IDF閾値をログ
+          if self.use_tfidf_threshold and self.tfidf_threshold is not None:
+            # 閾値を正の値に制約（softplus）
+            threshold_value = F.softplus(self.tfidf_threshold)
+            self.log(name='trainer/tfidf_threshold',
+                    value=threshold_value.item(),
+                    on_step=True,
+                    on_epoch=False,
+                    sync_dist=True)
     
     if self.change_of_variables or self.importance_sampling:
       return log_p_theta * torch.log1p(
@@ -1204,20 +1317,91 @@ class Diffusion(L.LightningModule):
     return - log_p_theta * (
       dsigma / torch.expm1(sigma))[:, None]
   
+  def compute_tfidf_scores(self, sequence):
+    """
+    Compute TF-IDF scores for a sequence.
+    
+    Args:
+        sequence: torch.Tensor of shape (seq_length,) with token IDs
+    
+    Returns:
+        tfidf_scores: torch.Tensor of shape (seq_length,) with TF-IDF scores
+    """
+    if not self.use_tfidf_threshold or len(self.id_to_idf) == 0:
+      return None
+    
+    sequence_list = sequence.tolist()
+    seq_length = len(sequence_list)
+    
+    # TF (Term Frequency)を計算: シーケンス内での出現頻度
+    token_counts = collections.Counter(sequence_list)
+    total_tokens = sum(token_counts.values())
+    
+    # TF-IDFスコアを計算
+    tfidf_scores = []
+    for token_id in sequence_list:
+      # TF = (token_count in sequence) / (total tokens in sequence)
+      tf = token_counts[token_id] / total_tokens if total_tokens > 0 else 0.0
+      
+      # IDF = 事前計算済みのIDFスコア（なければ0）
+      idf = self.id_to_idf.get(token_id, 0.0)
+      
+      # TF-IDF = TF * IDF
+      tfidf = tf * idf
+      tfidf_scores.append(tfidf)
+    
+    tfidf_scores = torch.tensor(tfidf_scores, dtype=torch.float32, device=sequence.device)
+    
+    # データセット全体の統計量に基づく正規化（デフォルト: z-score）
+    if self.normalize_tfidf and self.tfidf_norm_method == 'zscore':
+      tfidf_scores = (tfidf_scores - self.tfidf_mean) / (self.tfidf_std + 1e-8)
+    
+    return tfidf_scores
+
   def create_sequence_mask(self, sequence, threshold):
     """
-    Create a binary mask for the sequence where tokens that appear more than
-    'threshold' times are marked as 0, and others as 1.
-    input:
+    Create a binary mask for the sequence.
+    
+    If use_tfidf_threshold is True, uses TF-IDF scores with learnable threshold.
+    Otherwise, uses frequency-based threshold (original implementation).
+    
+    Args:
         sequence: torch.Tensor of shape (seq_length,)
-        threshold: int, frequency threshold
-    output:
+        threshold: int or float, threshold value (frequency or TF-IDF)
+    
+    Returns:
         mask: torch.Tensor of shape (seq_length,), binary mask
+            - 1 for important tokens (anchor tokens)
+            - 0 for non-important tokens
     """
+    if self.use_tfidf_threshold and self.tfidf_threshold is not None:
+      # TF-IDFベースのマスク生成（微分可能）
+      tfidf_scores = self.compute_tfidf_scores(sequence)
+      
+      if tfidf_scores is not None:
+        # 閾値を正の値に制約（softplus）
+        threshold_value = F.softplus(self.tfidf_threshold)
+        
+        # Soft mask: 微分可能なマスク生成
+        # sigmoid((tfidf_scores - threshold) * temperature)
+        # 温度が高いほどhard maskに近づく
+        mask_soft = torch.sigmoid(
+          (tfidf_scores - threshold_value) * self.tfidf_temperature
+        )
+        
+        # Straight-through estimator: forwardはhard, backwardはsoft
+        mask_hard = (tfidf_scores >= threshold_value).float()
+        mask = mask_hard + (mask_soft - mask_soft.detach())
+        
+        return mask.to(sequence.device)
+    
+    # 元の実装: 頻度ベースの閾値
     token_counts = collections.Counter(sequence.tolist())
     return torch.tensor(
       [0 if token_counts[token.item()] > threshold else 1 for token in sequence],
-      dtype=torch.long)
+      dtype=torch.long,
+      device=sequence.device
+    )
 
   def _loss(self, x0, attention_mask, prefix):
     (input_tokens, output_tokens,

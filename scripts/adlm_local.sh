@@ -11,15 +11,15 @@ export MASTER_PORT="$(shuf -i 20000-39999 -n 1)"
 export HYDRA_FULL_ERROR=1
 
 torchrun \
-    --nproc-per-node=2 \
+    --nproc-per-node=1 \
     --nnodes=1 \
     --master_port="${MASTER_PORT}" \
     adlm_main.py \
-    loader.global_batch_size=16 \
+    loader.global_batch_size=8 \
     model=small \
-    data=openwebtext-streaming \
-    data.cache_dir=/home/smakoto/PROJECT/datasets \
-    wandb.name=adlm \
+    data=openwebtext-split \
+    data.cache_dir=//home_lab/b220083/PROJECT/datasets \
+    wandb.name=adlm_count_trainable \
     parameterization=subs \
     model.length=1024 \
     eval.compute_generative_perplexity=True \
