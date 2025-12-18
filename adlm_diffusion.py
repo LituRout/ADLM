@@ -1270,20 +1270,11 @@ class Diffusion(L.LightningModule):
         index=x0[:, :, None]).squeeze(-1)
       
       # create mask to only compute loss on anchor tokens
-      if self.use_tfidf_threshold:
-        # TF-IDFベースのマスク生成
-        anchor_masks = [
-          self.create_sequence_mask(x0[i], self.config.threshold)
-          for i in range(x0.shape[0])
-        ]
-        anchor_mask = torch.stack(anchor_masks).to(x0.device)
-      else:
-        # 元の頻度ベースのマスク生成
-        anchor_masks = [
-          self.create_sequence_mask(x0[i], self.config.threshold)
-          for i in range(x0.shape[0])
-        ]
-        anchor_mask = torch.stack(anchor_masks).to(x0.device)
+      anchor_masks = [
+        self.create_sequence_mask(x0[i], self.config.threshold)
+        for i in range(x0.shape[0])
+      ]
+      anchor_mask = torch.stack(anchor_masks).to(x0.device)
 
       # compute scaling factor for anchor loss
       progress = self.global_step / self.config.trainer.max_steps
